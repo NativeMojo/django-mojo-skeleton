@@ -11,14 +11,21 @@
 #
 # It is a CONTENT harness. The provisioning scripts cannot be executed (dnf,
 # alternatives, sshd -t, systemctl), so their guarantees are asserted against
-# their text, plus real syntax gates at the end. The one thing that IS executed
-# is `visudo -cf` against the sudoers asset — a malformed file there breaks sudo
+# their text, plus real syntax gates at the end. Two things ARE executed: the
+# bootstraps' Python setup block, against stub commands in a scratch directory,
+# and `visudo -cf` against the sudoers asset — a malformed file there breaks sudo
 # on every node in the fleet.
 set -u
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d)" && [ -n "$TMP" ] && [ -d "$TMP" ] \
+    || { echo "test_node_plane: could not create a scratch directory" >&2; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
+# PATH has no way to quote a colon: one in the scratch path would split a
+# stub-only PATH in two and let a run find commands outside the stub directory.
+case "$TMP" in
+    *:*) echo "test_node_plane: the scratch path contains a colon ($TMP); set TMPDIR to one without" >&2; exit 1 ;;
+esac
 
 PASS=0
 FAIL=0
@@ -80,7 +87,7 @@ TF_PROD="$REPO/aws/terraform/envs/example.prod.tfvars"
 # distro tools. AWS CLI's AL2023 launcher includes both whitespace after #!
 # and the -s interpreter flag, so an exact '#!/usr/bin/python3' matcher misses
 # it even though it depends on the distro's Python 3.9 awscli package.
-echo "bootstraps: every distro-python shebang form is pinned before remapping"
+echo "bootstraps: every distro-python shebang form is pinned to Python 3.9"
 for f in "$BOOTSTRAP" "$WWW"; do
     n="$(basename "$f")"
     assert_fixed "$f" "grep -rlZ --binary-files=without-match -E '^#![[:space:]]*/usr/bin/python3([[:space:]]|$)'" \
@@ -190,6 +197,173 @@ assert_lacks "$DEPLOY_SH" "cp -f .*systemd" "it no longer copies systemd units i
 # /etc/cron.d is written once at provisioning time and there is no
 # cron-convergence plane, so a module name baked in there would be permanent.
 assert_lacks "$DEPLOY_SH" "cron.d/3_mojo_jobs" "and the jobs cron is node_setup's job now"
+
+# Order matters (#14767). The repair skips a tool that already runs, so pinning
+# shebangs first would leave it nothing to shadow, and the next package update
+# would break the tools again. The installs come before the switch so a failed
+# download stops the script while the OS tools still work.
+echo "bootstraps: install, switch python3, repair, then pin shebangs"
+line_of() { # file literal — first line holding it, comments excluded
+    grep -nF -- "$2" "$1" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1
+}
+for f in "$BOOTSTRAP" "$WWW"; do
+    n="$(basename "$f")"
+    getpip="$(line_of "$f" 'get-pip.py | python${PYTHON_VER}')"
+    install="$(line_of "$f" 'pip install \')"
+    switch="$(line_of "$f" 'alternatives --install /usr/bin/python3 python3')"
+    repair="$(line_of "$f" '/usr/bin/python3 -E -P -s -m mojo.deploy.os_python repair --no-reload')"
+    pin="$(line_of "$f" "done < <(grep -rlZ --binary-files=without-match -E '^#!")"
+    if [ -n "$getpip" ] && [ -n "$install" ] && [ -n "$switch" ] && [ -n "$repair" ] && [ -n "$pin" ] \
+        && [ "$getpip" -lt "$install" ] && [ "$install" -lt "$switch" ] \
+        && [ "$switch" -lt "$repair" ] && [ "$repair" -lt "$pin" ]; then
+        ok "$n runs get-pip, pip install, switch, repair, pin in that order"
+    else
+        fail "$n order is wrong (get-pip ${getpip:-none}, install ${install:-none}, switch ${switch:-none}, repair ${repair:-none}, pin ${pin:-none})"
+    fi
+    if sed -n '/os_python repair --no-reload \\$/{n;p;}' "$f" | grep -q '^    || log "WARNING'; then
+        ok "$n only warns when the repair fails"
+    else
+        fail "$n must not abort when the repair fails"
+    fi
+    if grep -E '^[^#]*sed -i.*/usr/bin/dnf' "$f" >/dev/null; then
+        fail "$n edits dnf's shebang early, so the repair would skip dnf"
+    else
+        ok "$n leaves dnf's shebang for the repair to find"
+    fi
+done
+
+# The block above is also RUN, against stub commands and a scratch copy of the
+# OS tools, because its failure paths are what keep a node's dnf working. It
+# must never touch the machine running this harness, so:
+#   - the scratch directory is new each time, and any setup error skips the run
+#   - its path reaches the block as data ($BOX), never as spliced shell source
+#   - the block's PATH holds only the stubs and the three real tools it needs,
+#     so a missing stub is "command not found", not the host's own command
+#   - a colon in the scratch path would split that PATH, so this harness refuses
+#     to start with one (see the top of the file)
+echo "bootstraps: a failed step never leaves python3 switched with the OS tools broken"
+STUBS="sleep alternatives python3.12 curl pip os-repair"
+run_python_setup() { # script failing-step [stub-to-remove] — sets RC, CALLS, PINNED
+    RC=not-run; CALLS=not-run; PINNED=not-run
+    local box
+    # The space is deliberate: an unquoted path would show up as a failure.
+    box="$(mktemp -d "$TMP/python setup.XXXXXX")" && [ -d "$box" ] || return 0
+    (
+        set -e
+        mkdir -p "$box/bin" "$box/usr/bin" "$box/usr/sbin" "$box/usr/libexec"
+        : > "$box/calls"
+        for tool in cloud-init cloud-id dnf; do
+            printf '#!/usr/bin/python3\n' > "$box/usr/bin/$tool"
+        done
+        printf '#! /usr/bin/python3 -s\n' > "$box/usr/bin/aws"
+
+        # Shell builtins only: the block's PATH has no basename or cat.
+        cat > "$box/bin/stub" <<'STUB'
+#!/bin/bash
+name="${0##*/}"
+case "$name" in
+    sleep)        exit 0 ;;
+    alternatives) step="switch-$3" ;;
+    python3.12)   while IFS= read -r _; do :; done; step="get-pip" ;;
+    *)            step="$name" ;;
+esac
+echo "$step" >> "$CALLS_FILE"
+[ "$step" = "$FAIL_STEP" ] && exit 22
+exit 0
+STUB
+        chmod +x "$box/bin/stub"
+        for tool in $STUBS; do
+            ln -s stub "$box/bin/$tool"
+            [ -x "$box/bin/$tool" ]
+        done
+        for tool in bash grep sed; do
+            real="$(type -P "$tool")"
+            ln -s "$real" "$box/bin/$tool"
+            [ -x "$box/bin/$tool" ]
+        done
+
+        {
+            echo 'set -euo pipefail'
+            echo 'PYTHON_VER=3.12'
+            echo 'log() { :; }'
+            sed -n '/^retry() {/,/^}/p' "$1"
+            sed -n '/^log "Installing pip\.\.\."/,/^done < <(grep -rlZ/p' "$1" \
+                | sed -e 's|^/usr/bin/python3 -E|os-repair -E|' \
+                      -e "s|' /usr/bin /usr/sbin /usr/libexec |' \"\$BOX/usr/bin\" \"\$BOX/usr/sbin\" \"\$BOX/usr/libexec\" |"
+        } > "$box/block.sh"
+        # Both redirections took, and nothing runs or scans a host path.
+        grep -q '^os-repair -E' "$box/block.sh"
+        grep -qF "' \"\$BOX/usr/bin\" \"\$BOX/usr/sbin\" \"\$BOX/usr/libexec\" " "$box/block.sh"
+        if grep -qE "' /usr/|^[[:space:]]*/" "$box/block.sh"; then exit 1; fi
+
+        if [ -n "${3:-}" ]; then rm "$box/bin/$3"; fi
+    ) >/dev/null 2>&1
+    [ $? -eq 0 ] || return 0
+
+    env -i PATH="$box/bin" BOX="$box" CALLS_FILE="$box/calls" FAIL_STEP="$2" \
+        "$BASH" "$box/block.sh" >/dev/null 2>&1
+    RC=$?
+    CALLS="$(uniq "$box/calls" | paste -sd' ' -)"
+    PINNED="$(grep -rlE '^#!/usr/bin/python3\.9( -s)?$' "$box/usr" | wc -l | tr -d ' ')"
+}
+
+# Two bystanders the runs below must not reach: a file where an unquoted scratch
+# path would land, and commands standing in for the host's own.
+mkdir -p "$TMP/python" "$TMP/host-bin"
+printf '#!/usr/bin/python3\n' > "$TMP/python/bystander"
+for tool in $STUBS; do
+    printf '#!/bin/bash\necho "%s" >> "%s"\n' "$tool" "$TMP/host-calls" > "$TMP/host-bin/$tool"
+    chmod +x "$TMP/host-bin/$tool"
+done
+: > "$TMP/host-calls"
+
+for f in "$BOOTSTRAP" "$WWW"; do
+    n="$(basename "$f")"
+    run_python_setup "$f" none
+    assert_eq "$RC/$CALLS/$PINNED" "0/curl get-pip pip switch-python switch-python3 os-repair/4" \
+        "$n: a clean run switches python3 last, repairs, and pins all four tools"
+    run_python_setup "$f" curl
+    case "$RC/$CALLS" in
+        0/*|not-run/*|*switch-*) fail "$n: a failed get-pip download must stop before the switch (exit $RC, ran: $CALLS)" ;;
+        *) ok "$n: a failed get-pip download stops before the switch, even with pip present" ;;
+    esac
+    run_python_setup "$f" pip
+    assert_eq "$RC/$CALLS" "22/curl get-pip pip" "$n: a failed pip install stops before the switch"
+    run_python_setup "$f" switch-python
+    assert_eq "$RC/$CALLS" "22/curl get-pip pip switch-python" "$n: a failed python alias stops with python3 not switched"
+    run_python_setup "$f" os-repair
+    assert_eq "$RC/$PINNED" "0/4" "$n: a failed repair still pins all four tools"
+
+    PATH="$TMP/host-bin:$PATH" run_python_setup "$f" none alternatives
+    assert_eq "$RC/$CALLS" "127/curl get-pip pip" "$n: with a stub missing, the run stops instead of finding the host's command"
+    ln() { return 1; }
+    run_python_setup "$f" none
+    unset -f ln
+    assert_eq "$RC" "not-run" "$n: a scratch setup error skips the run"
+done
+assert_eq "$(cat "$TMP/host-calls")" "" "no run reached a host command"
+
+# Start this harness again with a colon in TMPDIR. The part before the colon is
+# a directory of decoys, where a split PATH would look first. The outer check
+# only matters if the refusal is ever lost: it keeps the inner run from
+# starting another.
+case "$TMP" in
+    *:*) ;;
+    *)
+        mkdir -p "$TMP/colon" "$TMP/colon:tmp"
+        for tool in $STUBS bash grep sed; do
+            printf '#!/bin/bash\necho "%s" >> "%s"\n' "$tool" "$TMP/colon-calls" > "$TMP/colon/$tool"
+            chmod +x "$TMP/colon/$tool"
+        done
+        : > "$TMP/colon-calls"
+        TMPDIR="$TMP/colon:tmp" "$BASH" "$REPO/tests/deploy/test_node_plane.sh" > "$TMP/colon-out" 2>&1
+        assert_eq "$?" "1" "a scratch path with a colon is refused"
+        assert_has "$TMP/colon-out" "scratch path contains a colon" "the refusal says why"
+        assert_eq "$(sort -u "$TMP/colon-calls" | paste -sd' ' -)" "" "the refused run called no decoy"
+        assert_eq "$(ls -A "$TMP/colon:tmp")" "" "the refused run left no scratch files"
+        ;;
+esac
+assert_eq "$(cat "$TMP/python/bystander")" "#!/usr/bin/python3" "no run edited a file outside its scratch directory"
 
 # ── Group D: certbot, still isolated, still audible ──────────────────────────
 

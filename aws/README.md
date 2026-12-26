@@ -293,9 +293,19 @@ The rpm `awscli-2` is built for the distro's older Python (on AL2023, 3.9,
 `#! /usr/bin/python3 -s`. Provisioning points `/usr/bin/python3` at 3.12 for the
 app, so the CLI resolves to an interpreter with no awscli. **Do not repoint
 `/usr/bin/python3` at 3.9** — the framework needs 3.12, and the deploy plane runs
-`python3 ./bin/manage.py` and `python3 -m mojo.deploy`. Shadow the CLI instead,
-which also survives `dnf update awscli-2` (editing `/usr/bin/aws` does not — the
-package restores the broken shebang with no signal):
+`python3 ./bin/manage.py` and `python3 -m mojo.deploy`. Run the framework's
+repair instead. It shadows `aws`, and `cloud-init`, `cloud-id` and `dnf`, which
+break the same way, and never edits a package-owned file:
+
+```bash
+sudo /usr/bin/python3 -E -P -s -m mojo.deploy.os_python check    # exit 2 if a repair is needed
+sudo /usr/bin/python3 -E -P -s -m mojo.deploy.os_python repair
+```
+
+Both bootstrap scripts run the repair after installing django-mojo. On a
+framework too old to have the module, shadow the CLI by hand. This also survives
+`dnf update awscli-2` (editing `/usr/bin/aws` does not — the package restores the
+broken shebang with no signal):
 
 ```bash
 sudo tee /usr/local/bin/aws >/dev/null <<'EOF'
