@@ -80,7 +80,7 @@ TF_PROD="$REPO/aws/terraform/envs/example.prod.tfvars"
 # distro tools. AWS CLI's AL2023 launcher includes both whitespace after #!
 # and the -s interpreter flag, so an exact '#!/usr/bin/python3' matcher misses
 # it even though it depends on the distro's Python 3.9 awscli package.
-echo "bootstraps: every distro-python shebang form is pinned before remapping"
+echo "bootstraps: every distro-python shebang form is pinned to Python 3.9"
 for f in "$BOOTSTRAP" "$WWW"; do
     n="$(basename "$f")"
     assert_fixed "$f" "grep -rlZ --binary-files=without-match -E '^#![[:space:]]*/usr/bin/python3([[:space:]]|$)'" \
@@ -190,6 +190,40 @@ assert_lacks "$DEPLOY_SH" "cp -f .*systemd" "it no longer copies systemd units i
 # /etc/cron.d is written once at provisioning time and there is no
 # cron-convergence plane, so a module name baked in there would be permanent.
 assert_lacks "$DEPLOY_SH" "cron.d/3_mojo_jobs" "and the jobs cron is node_setup's job now"
+
+# Order matters (#14767). The repair skips a tool that already runs, so pinning
+# shebangs first would leave it nothing to shadow, and the next package update
+# would break the tools again. The installs come before the switch so a failed
+# download stops the script while the OS tools still work.
+echo "bootstraps: install, switch python3, repair, then pin shebangs"
+line_of() { # file literal — first line holding it, comments excluded
+    grep -nF -- "$2" "$1" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1
+}
+for f in "$BOOTSTRAP" "$WWW"; do
+    n="$(basename "$f")"
+    getpip="$(line_of "$f" 'get-pip.py | python${PYTHON_VER}')"
+    install="$(line_of "$f" 'pip install \')"
+    switch="$(line_of "$f" 'alternatives --install /usr/bin/python3 python3')"
+    repair="$(line_of "$f" '/usr/bin/python3 -E -P -s -m mojo.deploy.os_python repair --no-reload')"
+    pin="$(line_of "$f" "done < <(grep -rlZ --binary-files=without-match -E '^#!")"
+    if [ -n "$getpip" ] && [ -n "$install" ] && [ -n "$switch" ] && [ -n "$repair" ] && [ -n "$pin" ] \
+        && [ "$getpip" -lt "$install" ] && [ "$install" -lt "$switch" ] \
+        && [ "$switch" -lt "$repair" ] && [ "$repair" -lt "$pin" ]; then
+        ok "$n runs get-pip, pip install, switch, repair, pin in that order"
+    else
+        fail "$n order is wrong (get-pip ${getpip:-none}, install ${install:-none}, switch ${switch:-none}, repair ${repair:-none}, pin ${pin:-none})"
+    fi
+    if sed -n '/os_python repair --no-reload \\$/{n;p;}' "$f" | grep -q '^    || log "WARNING'; then
+        ok "$n only warns when the repair fails"
+    else
+        fail "$n must not abort when the repair fails"
+    fi
+    if grep -E '^[^#]*sed -i.*/usr/bin/dnf' "$f" >/dev/null; then
+        fail "$n edits dnf's shebang early, so the repair would skip dnf"
+    else
+        ok "$n leaves dnf's shebang for the repair to find"
+    fi
+done
 
 # ── Group D: certbot, still isolated, still audible ──────────────────────────
 

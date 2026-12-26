@@ -119,8 +119,6 @@ dnf install -y \
     nginx ImageMagick inotify-tools \
     "python${PYTHON_VER}" "python${PYTHON_VER}-devel"
 
-sed -i '1s|^#!/usr/bin/python3$|#!/usr/bin/python3.9|' /usr/bin/dnf
-
 log "Enabling services..."
 systemctl enable --now crond.service
 systemctl enable --now rsyslog
@@ -331,26 +329,14 @@ chown www:www /var/www/certbot
 
 # ── Python setup (AFTER all dnf operations) ───────────────────────────────────
 #
-# AL2023 system tools (dnf, AWS CLI, and potentially others) shebang on
-# /usr/bin/python3, sometimes with whitespace after #! and interpreter flags,
-# and depend on that resolving to the real system Python
-# 3.9, which has their C-extension bindings (e.g. dnf's own module) installed
-# for it specifically — those bindings aren't available for any other
-# interpreter and aren't pip-installable. Before remapping /usr/bin/python3 to
-# ${PYTHON_VER} below (which our own project scripts rely on), pin every
-# OS-provided script with that interpreter to python3.9 explicitly, preserving
-# flags such as AWS CLI's `-s`, so they keep working regardless of what
-# /usr/bin/python3 points to afterward.
-log "Pinning OS python3 scripts to python3.9 before remapping /usr/bin/python3..."
-while IFS= read -r -d '' f; do
-    sed -i -E '1s|^#![[:space:]]*/usr/bin/python3([[:space:]].*)?$|#!/usr/bin/python3.9\1|' "$f"
-    log "  pinned shebang: $f"
-done < <(grep -rlZ --binary-files=without-match -E '^#![[:space:]]*/usr/bin/python3([[:space:]]|$)' /usr/bin /usr/sbin /usr/libexec 2>/dev/null)
-
-log "Configuring Python ${PYTHON_VER}..."
-alternatives --install /usr/bin/python3 python3 "/usr/bin/python${PYTHON_VER}" 20
-alternatives --install /usr/bin/python  python  "/usr/bin/python${PYTHON_VER}" 20
-
+# The order matters:
+#   1. install pip and django-mojo, while /usr/bin/python3 is still the system
+#      3.9: a failed download stops here with the OS tools still working
+#   2. switch /usr/bin/python3 to ${PYTHON_VER}, which our own scripts rely on
+#   3. run the framework's repair for the OS tools the switch breaks
+#   4. pin the remaining OS scripts to 3.9
+# Step 4 must stay after step 3: the repair skips a tool that already runs, so
+# pinning first would leave it nothing to repair.
 log "Installing pip..."
 retry bash -c "curl -fsSL https://bootstrap.pypa.io/get-pip.py | python${PYTHON_VER}"
 
@@ -361,14 +347,29 @@ pip install \
     "psycopg[binary]" \
     django-mojo
 
-# Shadow the OS tools (cloud-init, dnf, aws) onto Python 3.9 with the framework's
-# own repair, which a package update does not undo. It needs django-mojo, so it
-# runs after the install above, and it is warn-only: an older framework without
-# the module, or a refused repair, must not abort the bootstrap. No systemd
-# reload here; the framework's repair on each deploy completes that check.
+log "Configuring Python ${PYTHON_VER}..."
+alternatives --install /usr/bin/python3 python3 "/usr/bin/python${PYTHON_VER}" 20
+alternatives --install /usr/bin/python  python  "/usr/bin/python${PYTHON_VER}" 20
+
+# AL2023's cloud-init, dnf and AWS CLI need the system Python 3.9, which has
+# their packages. The repair shadows them onto it without editing their files, so
+# a package update does not undo it. Warn-only: an older framework without the
+# module, or a refused repair, must not abort the bootstrap, and step 4 still
+# pins the tools. No systemd reload here; the framework's repair on each deploy
+# completes that check.
 log "Repairing OS tools for the Python ${PYTHON_VER} switch..."
 /usr/bin/python3 -E -P -s -m mojo.deploy.os_python repair --no-reload \
     || log "WARNING: OS Python repair did not complete (exit $?). Check with: sudo /usr/bin/python3 -E -P -s -m mojo.deploy.os_python check"
+
+# Any other OS script may shebang on /usr/bin/python3 too, sometimes with
+# whitespace after #! and interpreter flags, and depend on 3.9's C-extension
+# bindings, which aren't pip-installable. Pin each one to python3.9 explicitly,
+# preserving flags such as AWS CLI's `-s`. A package update undoes this edit.
+log "Pinning OS python3 scripts to python3.9..."
+while IFS= read -r -d '' f; do
+    sed -i -E '1s|^#![[:space:]]*/usr/bin/python3([[:space:]].*)?$|#!/usr/bin/python3.9\1|' "$f"
+    log "  pinned shebang: $f"
+done < <(grep -rlZ --binary-files=without-match -E '^#![[:space:]]*/usr/bin/python3([[:space:]]|$)' /usr/bin /usr/sbin /usr/libexec 2>/dev/null)
 
 # ── Certbot, in its own venv ──────────────────────────────────────────────────
 # certbot shares NOTHING with the application: co-installed, any project pin
