@@ -361,6 +361,15 @@ pip install \
     "psycopg[binary]" \
     django-mojo
 
+# Shadow the OS tools (cloud-init, dnf, aws) onto Python 3.9 with the framework's
+# own repair, which a package update does not undo. It needs django-mojo, so it
+# runs after the install above, and it is warn-only: an older framework without
+# the module, or a refused repair, must not abort the bootstrap. No systemd
+# reload here; the framework's repair on each deploy completes that check.
+log "Repairing OS tools for the Python ${PYTHON_VER} switch..."
+/usr/bin/python3 -E -P -s -m mojo.deploy.os_python repair --no-reload \
+    || log "WARNING: OS Python repair did not complete (exit $?). Check with: sudo /usr/bin/python3 -E -P -s -m mojo.deploy.os_python check"
+
 # ── Certbot, in its own venv ──────────────────────────────────────────────────
 # certbot shares NOTHING with the application: co-installed, any project pin
 # lands in the same interpreter, and a newer cryptography is enough to break
