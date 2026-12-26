@@ -18,7 +18,8 @@
 set -u
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d)" && [ -n "$TMP" ] && [ -d "$TMP" ] \
+    || { echo "test_node_plane: could not create a scratch directory" >&2; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
 
 PASS=0
@@ -227,58 +228,88 @@ for f in "$BOOTSTRAP" "$WWW"; do
 done
 
 # The block above is also RUN, against stub commands and a scratch copy of the
-# OS tools, because its failure paths are what keep a node's dnf working. Only
-# the two absolute paths it touches are redirected into the scratch directory.
+# OS tools, because its failure paths are what keep a node's dnf working. It
+# must never touch the machine running this harness, so:
+#   - the scratch directory is new each time, and any setup error skips the run
+#   - its path reaches the block as data ($BOX), never as spliced shell source
+#   - the block's PATH holds only the stubs and the three real tools it needs,
+#     so a missing stub is "command not found", not the host's own command
 echo "bootstraps: a failed step never leaves python3 switched with the OS tools broken"
-run_python_setup() { # script failing-step — sets RC, CALLS, PINNED
-    local box="$TMP/setup"
-    rm -rf "$box"; mkdir -p "$box/bin" "$box/usr/bin" "$box/usr/sbin" "$box/usr/libexec"
-    : > "$box/calls"
-    local tool
-    for tool in cloud-init cloud-id dnf; do
-        printf '#!/usr/bin/python3\n' > "$box/usr/bin/$tool"
-    done
-    printf '#! /usr/bin/python3 -s\n' > "$box/usr/bin/aws"
+STUBS="sleep alternatives python3.12 curl pip os-repair"
+run_python_setup() { # script failing-step [stub-to-remove] — sets RC, CALLS, PINNED
+    RC=not-run; CALLS=not-run; PINNED=not-run
+    local box
+    # The space is deliberate: an unquoted path would show up as a failure.
+    box="$(mktemp -d "$TMP/python setup.XXXXXX")" && [ -d "$box" ] || return 0
+    (
+        set -e
+        mkdir -p "$box/bin" "$box/usr/bin" "$box/usr/sbin" "$box/usr/libexec"
+        : > "$box/calls"
+        for tool in cloud-init cloud-id dnf; do
+            printf '#!/usr/bin/python3\n' > "$box/usr/bin/$tool"
+        done
+        printf '#! /usr/bin/python3 -s\n' > "$box/usr/bin/aws"
 
-    cat > "$box/bin/stub" <<'STUB'
+        # Shell builtins only: the block's PATH has no basename or cat.
+        cat > "$box/bin/stub" <<'STUB'
 #!/bin/bash
-name="$(basename "$0")"
+name="${0##*/}"
 case "$name" in
     sleep)        exit 0 ;;
     alternatives) step="switch-$3" ;;
-    python3.12)   cat >/dev/null; step="get-pip" ;;
+    python3.12)   while IFS= read -r _; do :; done; step="get-pip" ;;
     *)            step="$name" ;;
 esac
 echo "$step" >> "$CALLS_FILE"
 [ "$step" = "$FAIL_STEP" ] && exit 22
 exit 0
 STUB
-    chmod +x "$box/bin/stub"
-    for tool in sleep alternatives python3.12 curl pip os-repair; do
-        ln -s stub "$box/bin/$tool"
-    done
+        chmod +x "$box/bin/stub"
+        for tool in $STUBS; do
+            ln -s stub "$box/bin/$tool"
+            [ -x "$box/bin/$tool" ]
+        done
+        for tool in bash grep sed; do
+            real="$(type -P "$tool")"
+            ln -s "$real" "$box/bin/$tool"
+            [ -x "$box/bin/$tool" ]
+        done
 
-    {
-        echo 'set -euo pipefail'
-        echo 'PYTHON_VER=3.12'
-        echo 'log() { :; }'
-        sed -n '/^retry() {/,/^}/p' "$1"
-        sed -n '/^log "Installing pip\.\.\."/,/^done < <(grep -rlZ/p' "$1" \
-            | sed -e "s|^/usr/bin/python3 -E|os-repair -E|" \
-                  -e "s|' /usr/bin /usr/sbin /usr/libexec |' $box/usr/bin $box/usr/sbin $box/usr/libexec |"
-    } > "$box/block.sh"
-    # Never run a block that still points at this machine's own tools.
-    if ! grep -q '^os-repair -E' "$box/block.sh" || ! grep -qF "$box/usr/libexec" "$box/block.sh" \
-        || grep -qE "' /usr/bin |^/usr/bin/" "$box/block.sh"; then
-        RC=not-run; CALLS=not-run; PINNED=not-run
-        return
-    fi
-    PATH="$box/bin:$PATH" CALLS_FILE="$box/calls" FAIL_STEP="$2" \
-        bash "$box/block.sh" >/dev/null 2>&1
+        {
+            echo 'set -euo pipefail'
+            echo 'PYTHON_VER=3.12'
+            echo 'log() { :; }'
+            sed -n '/^retry() {/,/^}/p' "$1"
+            sed -n '/^log "Installing pip\.\.\."/,/^done < <(grep -rlZ/p' "$1" \
+                | sed -e 's|^/usr/bin/python3 -E|os-repair -E|' \
+                      -e "s|' /usr/bin /usr/sbin /usr/libexec |' \"\$BOX/usr/bin\" \"\$BOX/usr/sbin\" \"\$BOX/usr/libexec\" |"
+        } > "$box/block.sh"
+        # Both redirections took, and nothing runs or scans a host path.
+        grep -q '^os-repair -E' "$box/block.sh"
+        grep -qF "' \"\$BOX/usr/bin\" \"\$BOX/usr/sbin\" \"\$BOX/usr/libexec\" " "$box/block.sh"
+        if grep -qE "' /usr/|^[[:space:]]*/" "$box/block.sh"; then exit 1; fi
+
+        if [ -n "${3:-}" ]; then rm "$box/bin/$3"; fi
+    ) >/dev/null 2>&1
+    [ $? -eq 0 ] || return 0
+
+    env -i PATH="$box/bin" BOX="$box" CALLS_FILE="$box/calls" FAIL_STEP="$2" \
+        "$BASH" "$box/block.sh" >/dev/null 2>&1
     RC=$?
     CALLS="$(uniq "$box/calls" | paste -sd' ' -)"
     PINNED="$(grep -rlE '^#!/usr/bin/python3\.9( -s)?$' "$box/usr" | wc -l | tr -d ' ')"
 }
+
+# Two bystanders the runs below must not reach: a file where an unquoted scratch
+# path would land, and commands standing in for the host's own.
+mkdir -p "$TMP/python" "$TMP/host-bin"
+printf '#!/usr/bin/python3\n' > "$TMP/python/bystander"
+for tool in $STUBS; do
+    printf '#!/bin/bash\necho "%s" >> "%s"\n' "$tool" "$TMP/host-calls" > "$TMP/host-bin/$tool"
+    chmod +x "$TMP/host-bin/$tool"
+done
+: > "$TMP/host-calls"
+
 for f in "$BOOTSTRAP" "$WWW"; do
     n="$(basename "$f")"
     run_python_setup "$f" none
@@ -295,7 +326,16 @@ for f in "$BOOTSTRAP" "$WWW"; do
     assert_eq "$RC/$CALLS" "22/curl get-pip pip switch-python" "$n: a failed python alias stops with python3 not switched"
     run_python_setup "$f" os-repair
     assert_eq "$RC/$PINNED" "0/4" "$n: a failed repair still pins all four tools"
+
+    PATH="$TMP/host-bin:$PATH" run_python_setup "$f" none alternatives
+    assert_eq "$RC/$CALLS" "127/curl get-pip pip" "$n: with a stub missing, the run stops instead of finding the host's command"
+    ln() { return 1; }
+    run_python_setup "$f" none
+    unset -f ln
+    assert_eq "$RC" "not-run" "$n: a scratch setup error skips the run"
 done
+assert_eq "$(cat "$TMP/host-calls")" "" "no run reached a host command"
+assert_eq "$(cat "$TMP/python/bystander")" "#!/usr/bin/python3" "no run edited a file outside its scratch directory"
 
 # ── Group D: certbot, still isolated, still audible ──────────────────────────
 
