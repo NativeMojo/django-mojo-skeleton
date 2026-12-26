@@ -338,7 +338,9 @@ chown www:www /var/www/certbot
 # Step 4 must stay after step 3: the repair skips a tool that already runs, so
 # pinning first would leave it nothing to repair.
 log "Installing pip..."
-retry bash -c "curl -fsSL https://bootstrap.pypa.io/get-pip.py | python${PYTHON_VER}"
+# pipefail: without it a failed download feeds python an empty script, which
+# succeeds, and any pip already installed would carry the script to the switch.
+retry bash -o pipefail -c "curl -fsSL https://bootstrap.pypa.io/get-pip.py | python${PYTHON_VER}"
 
 # Base Python packages (project-specific deps go in ec2_deploy.sh)
 # django-mojo pulls in the correct Django version itself — don't pin django separately.
@@ -348,8 +350,10 @@ pip install \
     django-mojo
 
 log "Configuring Python ${PYTHON_VER}..."
-alternatives --install /usr/bin/python3 python3 "/usr/bin/python${PYTHON_VER}" 20
+# python3 goes last: nothing that can stop the script may sit between its switch
+# and the repair, or the OS tools would be left broken.
 alternatives --install /usr/bin/python  python  "/usr/bin/python${PYTHON_VER}" 20
+alternatives --install /usr/bin/python3 python3 "/usr/bin/python${PYTHON_VER}" 20
 
 # AL2023's cloud-init, dnf and AWS CLI need the system Python 3.9, which has
 # their packages. The repair shadows them onto it without editing their files, so

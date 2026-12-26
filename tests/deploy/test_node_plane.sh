@@ -11,8 +11,9 @@
 #
 # It is a CONTENT harness. The provisioning scripts cannot be executed (dnf,
 # alternatives, sshd -t, systemctl), so their guarantees are asserted against
-# their text, plus real syntax gates at the end. The one thing that IS executed
-# is `visudo -cf` against the sudoers asset — a malformed file there breaks sudo
+# their text, plus real syntax gates at the end. Two things ARE executed: the
+# bootstraps' Python setup block, against stub commands in a scratch directory,
+# and `visudo -cf` against the sudoers asset — a malformed file there breaks sudo
 # on every node in the fleet.
 set -u
 
@@ -223,6 +224,77 @@ for f in "$BOOTSTRAP" "$WWW"; do
     else
         ok "$n leaves dnf's shebang for the repair to find"
     fi
+done
+
+# The block above is also RUN, against stub commands and a scratch copy of the
+# OS tools, because its failure paths are what keep a node's dnf working. Only
+# the two absolute paths it touches are redirected into the scratch directory.
+echo "bootstraps: a failed step never leaves python3 switched with the OS tools broken"
+run_python_setup() { # script failing-step — sets RC, CALLS, PINNED
+    local box="$TMP/setup"
+    rm -rf "$box"; mkdir -p "$box/bin" "$box/usr/bin" "$box/usr/sbin" "$box/usr/libexec"
+    : > "$box/calls"
+    local tool
+    for tool in cloud-init cloud-id dnf; do
+        printf '#!/usr/bin/python3\n' > "$box/usr/bin/$tool"
+    done
+    printf '#! /usr/bin/python3 -s\n' > "$box/usr/bin/aws"
+
+    cat > "$box/bin/stub" <<'STUB'
+#!/bin/bash
+name="$(basename "$0")"
+case "$name" in
+    sleep)        exit 0 ;;
+    alternatives) step="switch-$3" ;;
+    python3.12)   cat >/dev/null; step="get-pip" ;;
+    *)            step="$name" ;;
+esac
+echo "$step" >> "$CALLS_FILE"
+[ "$step" = "$FAIL_STEP" ] && exit 22
+exit 0
+STUB
+    chmod +x "$box/bin/stub"
+    for tool in sleep alternatives python3.12 curl pip os-repair; do
+        ln -s stub "$box/bin/$tool"
+    done
+
+    {
+        echo 'set -euo pipefail'
+        echo 'PYTHON_VER=3.12'
+        echo 'log() { :; }'
+        sed -n '/^retry() {/,/^}/p' "$1"
+        sed -n '/^log "Installing pip\.\.\."/,/^done < <(grep -rlZ/p' "$1" \
+            | sed -e "s|^/usr/bin/python3 -E|os-repair -E|" \
+                  -e "s|' /usr/bin /usr/sbin /usr/libexec |' $box/usr/bin $box/usr/sbin $box/usr/libexec |"
+    } > "$box/block.sh"
+    # Never run a block that still points at this machine's own tools.
+    if ! grep -q '^os-repair -E' "$box/block.sh" || ! grep -qF "$box/usr/libexec" "$box/block.sh" \
+        || grep -qE "' /usr/bin |^/usr/bin/" "$box/block.sh"; then
+        RC=not-run; CALLS=not-run; PINNED=not-run
+        return
+    fi
+    PATH="$box/bin:$PATH" CALLS_FILE="$box/calls" FAIL_STEP="$2" \
+        bash "$box/block.sh" >/dev/null 2>&1
+    RC=$?
+    CALLS="$(uniq "$box/calls" | paste -sd' ' -)"
+    PINNED="$(grep -rlE '^#!/usr/bin/python3\.9( -s)?$' "$box/usr" | wc -l | tr -d ' ')"
+}
+for f in "$BOOTSTRAP" "$WWW"; do
+    n="$(basename "$f")"
+    run_python_setup "$f" none
+    assert_eq "$RC/$CALLS/$PINNED" "0/curl get-pip pip switch-python switch-python3 os-repair/4" \
+        "$n: a clean run switches python3 last, repairs, and pins all four tools"
+    run_python_setup "$f" curl
+    case "$RC/$CALLS" in
+        0/*|not-run/*|*switch-*) fail "$n: a failed get-pip download must stop before the switch (exit $RC, ran: $CALLS)" ;;
+        *) ok "$n: a failed get-pip download stops before the switch, even with pip present" ;;
+    esac
+    run_python_setup "$f" pip
+    assert_eq "$RC/$CALLS" "22/curl get-pip pip" "$n: a failed pip install stops before the switch"
+    run_python_setup "$f" switch-python
+    assert_eq "$RC/$CALLS" "22/curl get-pip pip switch-python" "$n: a failed python alias stops with python3 not switched"
+    run_python_setup "$f" os-repair
+    assert_eq "$RC/$PINNED" "0/4" "$n: a failed repair still pins all four tools"
 done
 
 # ── Group D: certbot, still isolated, still audible ──────────────────────────
