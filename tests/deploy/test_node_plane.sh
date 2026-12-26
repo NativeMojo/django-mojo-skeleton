@@ -21,6 +21,11 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 TMP="$(mktemp -d)" && [ -n "$TMP" ] && [ -d "$TMP" ] \
     || { echo "test_node_plane: could not create a scratch directory" >&2; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
+# PATH has no way to quote a colon: one in the scratch path would split a
+# stub-only PATH in two and let a run find commands outside the stub directory.
+case "$TMP" in
+    *:*) echo "test_node_plane: the scratch path contains a colon ($TMP); set TMPDIR to one without" >&2; exit 1 ;;
+esac
 
 PASS=0
 FAIL=0
@@ -234,6 +239,8 @@ done
 #   - its path reaches the block as data ($BOX), never as spliced shell source
 #   - the block's PATH holds only the stubs and the three real tools it needs,
 #     so a missing stub is "command not found", not the host's own command
+#   - a colon in the scratch path would split that PATH, so this harness refuses
+#     to start with one (see the top of the file)
 echo "bootstraps: a failed step never leaves python3 switched with the OS tools broken"
 STUBS="sleep alternatives python3.12 curl pip os-repair"
 run_python_setup() { # script failing-step [stub-to-remove] — sets RC, CALLS, PINNED
@@ -335,6 +342,27 @@ for f in "$BOOTSTRAP" "$WWW"; do
     assert_eq "$RC" "not-run" "$n: a scratch setup error skips the run"
 done
 assert_eq "$(cat "$TMP/host-calls")" "" "no run reached a host command"
+
+# Start this harness again with a colon in TMPDIR. The part before the colon is
+# a directory of decoys, where a split PATH would look first. The outer check
+# only matters if the refusal is ever lost: it keeps the inner run from
+# starting another.
+case "$TMP" in
+    *:*) ;;
+    *)
+        mkdir -p "$TMP/colon" "$TMP/colon:tmp"
+        for tool in $STUBS bash grep sed; do
+            printf '#!/bin/bash\necho "%s" >> "%s"\n' "$tool" "$TMP/colon-calls" > "$TMP/colon/$tool"
+            chmod +x "$TMP/colon/$tool"
+        done
+        : > "$TMP/colon-calls"
+        TMPDIR="$TMP/colon:tmp" "$BASH" "$REPO/tests/deploy/test_node_plane.sh" > "$TMP/colon-out" 2>&1
+        assert_eq "$?" "1" "a scratch path with a colon is refused"
+        assert_has "$TMP/colon-out" "scratch path contains a colon" "the refusal says why"
+        assert_eq "$(sort -u "$TMP/colon-calls" | paste -sd' ' -)" "" "the refused run called no decoy"
+        assert_eq "$(ls -A "$TMP/colon:tmp")" "" "the refused run left no scratch files"
+        ;;
+esac
 assert_eq "$(cat "$TMP/python/bystander")" "#!/usr/bin/python3" "no run edited a file outside its scratch directory"
 
 # ── Group D: certbot, still isolated, still audible ──────────────────────────
